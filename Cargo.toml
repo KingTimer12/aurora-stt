@@ -1,0 +1,21 @@
+[package]
+name = "aurora-stt"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+burn = { version = "0.21.0", features = ["metal", "ndarray"] }
+ort = { version = "2.0.0-rc.12", features = ["download-binaries"] }
+cpal = "0.15"
+tokenizers = { version = "0.19", default-features = false, features = ["http", "onig"] }
+hf-hub = "0.3"
+crossbeam-channel = "0.5"
+rustfft = "6"
+rubato = "0.15"
+safetensors = "0.3"
+thiserror = "2"
+anyhow = "1"
+half = "2"
+ndarray = "0.16"
+dirs = "5"
+reqwest = { version = "0.12", features = ["blocking"] }
