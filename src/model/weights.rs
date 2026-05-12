@@ -44,6 +44,93 @@ impl WeightMap {
     }
 }
 
+use burn::{
+    module::{Module, Param},
+    prelude::Backend,
+    tensor::Tensor,
+};
+
+impl WeightMap {
+    pub fn tensor_1d<B: Backend>(&self, key: &str, device: &B::Device) -> anyhow::Result<Tensor<B, 1>> {
+        let (shape, data) = self.require(key)?;
+        anyhow::ensure!(shape.len() == 1, "expected 1D tensor for '{key}', got {:?}", shape);
+        Ok(Tensor::<B, 1>::from_floats(data.as_slice(), device))
+    }
+
+    pub fn tensor_2d<B: Backend>(&self, key: &str, device: &B::Device) -> anyhow::Result<Tensor<B, 2>> {
+        let (shape, data) = self.require(key)?;
+        anyhow::ensure!(shape.len() == 2, "expected 2D tensor for '{key}', got {:?}", shape);
+        let flat = Tensor::<B, 1>::from_floats(data.as_slice(), device);
+        Ok(flat.reshape([shape[0], shape[1]]))
+    }
+
+    pub fn tensor_3d<B: Backend>(&self, key: &str, device: &B::Device) -> anyhow::Result<Tensor<B, 3>> {
+        let (shape, data) = self.require(key)?;
+        anyhow::ensure!(shape.len() == 3, "expected 3D tensor for '{key}', got {:?}", shape);
+        let flat = Tensor::<B, 1>::from_floats(data.as_slice(), device);
+        Ok(flat.reshape([shape[0], shape[1], shape[2]]))
+    }
+
+    /// Load a Linear module from "{prefix}.weight" and "{prefix}.bias".
+    pub fn load_linear<B: Backend>(
+        &self,
+        prefix: &str,
+        linear: burn::nn::Linear<B>,
+        device: &B::Device,
+    ) -> anyhow::Result<burn::nn::Linear<B>> {
+        let w = self.tensor_2d::<B>(&format!("{prefix}.weight"), device)?;
+        let b = self.tensor_1d::<B>(&format!("{prefix}.bias"), device)?;
+        let record = burn::nn::LinearRecord {
+            weight: Param::from_tensor(w),
+            bias: Some(Param::from_tensor(b)),
+        };
+        Ok(linear.load_record(record))
+    }
+
+    /// Load a Linear module with optional bias (k_proj has no bias in Whisper).
+    pub fn load_linear_optional_bias<B: Backend>(
+        &self,
+        prefix: &str,
+        linear: burn::nn::Linear<B>,
+        device: &B::Device,
+    ) -> anyhow::Result<burn::nn::Linear<B>> {
+        let w = self.tensor_2d::<B>(&format!("{prefix}.weight"), device)?;
+        let bias_key = format!("{prefix}.bias");
+        let b = if self.data.contains_key(&bias_key) {
+            Some(Param::from_tensor(self.tensor_1d::<B>(&bias_key, device)?))
+        } else {
+            None
+        };
+        let record = burn::nn::LinearRecord {
+            weight: Param::from_tensor(w),
+            bias: b,
+        };
+        Ok(linear.load_record(record))
+    }
+
+    /// Load a LayerNorm module from "{prefix}.weight" (gamma) and "{prefix}.bias" (beta).
+    /// Uses the template pattern to carry all config fields (epsilon) from the existing module.
+    pub fn load_layer_norm<B: Backend>(
+        &self,
+        prefix: &str,
+        ln: burn::nn::LayerNorm<B>,
+        device: &B::Device,
+    ) -> anyhow::Result<burn::nn::LayerNorm<B>> {
+        let gamma = self.tensor_1d::<B>(&format!("{prefix}.weight"), device)?;
+        let beta = self.tensor_1d::<B>(&format!("{prefix}.bias"), device)?;
+        // Use into_record() to get a full record (with epsilon populated), then replace gamma/beta.
+        let mut record = ln.into_record();
+        record.gamma = Param::from_tensor(gamma);
+        record.beta = Some(Param::from_tensor(beta));
+        // Rebuild a fresh LayerNorm to call load_record (same config — epsilon doesn't change).
+        // We extract d_model from gamma shape.
+        let d_model = record.gamma.val().dims()[0];
+        Ok(burn::nn::LayerNormConfig::new(d_model)
+            .init::<B>(device)
+            .load_record(record))
+    }
+}
+
 fn dtype_to_f32(data: &[u8], dtype: Dtype) -> Result<Vec<f32>> {
     match dtype {
         Dtype::F32 => {

@@ -8,7 +8,7 @@ use burn::{
     prelude::Backend,
     tensor::{activation, Tensor},
 };
-use crate::model::{attention::MultiHeadAttention, config::WhisperConfig};
+use crate::model::{attention::MultiHeadAttention, config::WhisperConfig, weights::WeightMap};
 
 #[derive(Module, Debug)]
 pub struct EncoderLayer<B: Backend> {
@@ -20,6 +20,20 @@ pub struct EncoderLayer<B: Backend> {
 }
 
 impl<B: Backend> EncoderLayer<B> {
+    pub fn load_from_weights(
+        mut self,
+        wm: &WeightMap,
+        prefix: &str,
+        device: &B::Device,
+    ) -> anyhow::Result<Self> {
+        self.self_attn = self.self_attn.load_from_weights(wm, &format!("{prefix}.self_attn"), device)?;
+        self.self_attn_layer_norm = wm.load_layer_norm(&format!("{prefix}.self_attn_layer_norm"), self.self_attn_layer_norm, device)?;
+        self.fc1 = wm.load_linear(&format!("{prefix}.fc1"), self.fc1, device)?;
+        self.fc2 = wm.load_linear(&format!("{prefix}.fc2"), self.fc2, device)?;
+        self.final_layer_norm = wm.load_layer_norm(&format!("{prefix}.final_layer_norm"), self.final_layer_norm, device)?;
+        Ok(self)
+    }
+
     fn new(cfg: &WhisperConfig, device: &B::Device) -> Self {
         Self {
             self_attn: MultiHeadAttention::new(cfg.d_model, cfg.num_heads, device),
@@ -69,6 +83,42 @@ impl<B: Backend> WhisperEncoder<B> {
             .collect();
         let layer_norm = LayerNormConfig::new(cfg.d_model).init(device);
         Self { conv1, conv2, layers, layer_norm }
+    }
+
+    pub fn load_from_weights(mut self, wm: &WeightMap, device: &B::Device) -> anyhow::Result<Self> {
+        use burn::module::{Module, Param};
+
+        // Conv1d: use template pattern — get existing record (has all config fields),
+        // replace weight/bias, reload into a fresh conv (same config).
+        let conv1_w = wm.tensor_3d::<B>("encoder.conv1.weight", device)?;
+        let conv1_b = wm.tensor_1d::<B>("encoder.conv1.bias", device)?;
+        let mut conv1_record = self.conv1.into_record();
+        conv1_record.weight = Param::from_tensor(conv1_w);
+        conv1_record.bias = Some(Param::from_tensor(conv1_b));
+        self.conv1 = Conv1dConfig::new(128, 1280, 3)
+            .with_padding(PaddingConfig1d::Explicit(1, 1))
+            .init::<B>(device)
+            .load_record(conv1_record);
+
+        let conv2_w = wm.tensor_3d::<B>("encoder.conv2.weight", device)?;
+        let conv2_b = wm.tensor_1d::<B>("encoder.conv2.bias", device)?;
+        let mut conv2_record = self.conv2.into_record();
+        conv2_record.weight = Param::from_tensor(conv2_w);
+        conv2_record.bias = Some(Param::from_tensor(conv2_b));
+        self.conv2 = Conv1dConfig::new(1280, 1280, 3)
+            .with_padding(PaddingConfig1d::Explicit(1, 1))
+            .with_stride(2)
+            .init::<B>(device)
+            .load_record(conv2_record);
+
+        // Transformer layers
+        let layers: anyhow::Result<Vec<_>> = self.layers.into_iter().enumerate()
+            .map(|(i, layer)| layer.load_from_weights(wm, &format!("encoder.layers.{i}"), device))
+            .collect();
+        self.layers = layers?;
+
+        self.layer_norm = wm.load_layer_norm("encoder.layer_norm", self.layer_norm, device)?;
+        Ok(self)
     }
 
     /// Input: [B, n_mels, n_frames] → Output: [B, n_frames/2, d_model]
