@@ -4,7 +4,7 @@ use burn::{
     prelude::Backend,
     tensor::{activation, Int, Tensor},
 };
-use crate::model::{attention::MultiHeadAttention, config::WhisperConfig};
+use crate::model::{attention::MultiHeadAttention, config::WhisperConfig, weights::WeightMap};
 
 #[derive(Module, Debug)]
 pub struct DecoderLayer<B: Backend> {
@@ -18,6 +18,22 @@ pub struct DecoderLayer<B: Backend> {
 }
 
 impl<B: Backend> DecoderLayer<B> {
+    pub fn load_from_weights(
+        mut self,
+        wm: &WeightMap,
+        prefix: &str,
+        device: &B::Device,
+    ) -> anyhow::Result<Self> {
+        self.self_attn = self.self_attn.load_from_weights(wm, &format!("{prefix}.self_attn"), device)?;
+        self.self_attn_layer_norm = wm.load_layer_norm(&format!("{prefix}.self_attn_layer_norm"), self.self_attn_layer_norm, device)?;
+        self.encoder_attn = self.encoder_attn.load_from_weights(wm, &format!("{prefix}.encoder_attn"), device)?;
+        self.encoder_attn_layer_norm = wm.load_layer_norm(&format!("{prefix}.encoder_attn_layer_norm"), self.encoder_attn_layer_norm, device)?;
+        self.fc1 = wm.load_linear(&format!("{prefix}.fc1"), self.fc1, device)?;
+        self.fc2 = wm.load_linear(&format!("{prefix}.fc2"), self.fc2, device)?;
+        self.final_layer_norm = wm.load_layer_norm(&format!("{prefix}.final_layer_norm"), self.final_layer_norm, device)?;
+        Ok(self)
+    }
+
     fn new(cfg: &WhisperConfig, device: &B::Device) -> Self {
         Self {
             self_attn: MultiHeadAttention::new(cfg.d_model, cfg.num_heads, device),
@@ -69,6 +85,23 @@ impl<B: Backend> WhisperDecoder<B> {
             vocab_size: cfg.vocab_size,
             d_model: cfg.d_model,
         }
+    }
+
+    pub fn load_from_weights(mut self, wm: &WeightMap, device: &B::Device) -> anyhow::Result<Self> {
+        // embed_tokens.weight [vocab_size, d_model]
+        let embed_w = wm.tensor_2d::<B>("decoder.embed_tokens.weight", device)?;
+        let embed_record = burn::nn::EmbeddingRecord {
+            weight: burn::module::Param::from_tensor(embed_w),
+        };
+        self.embed_tokens = self.embed_tokens.load_record(embed_record);
+
+        let layers: anyhow::Result<Vec<_>> = self.layers.into_iter().enumerate()
+            .map(|(i, layer)| layer.load_from_weights(wm, &format!("decoder.layers.{i}"), device))
+            .collect();
+        self.layers = layers?;
+
+        self.layer_norm = wm.load_layer_norm("decoder.layer_norm", self.layer_norm, device)?;
+        Ok(self)
     }
 
     /// tokens: [B, T_dec] int, enc_out: [B, T_enc, D]
