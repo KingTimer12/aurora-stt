@@ -4,17 +4,17 @@ use burn::{
     prelude::Backend,
     tensor::{activation, Int, Tensor},
 };
-use crate::model::{attention::MultiHeadAttention, config::WhisperConfig, weights::WeightMap};
+use crate::model::{attention::MultiHeadAttention, config::WhisperConfig, kv_cache::KvCache, weights::WeightMap};
 
 #[derive(Module, Debug)]
 pub struct DecoderLayer<B: Backend> {
-    self_attn: MultiHeadAttention<B>,
-    self_attn_layer_norm: LayerNorm<B>,
-    encoder_attn: MultiHeadAttention<B>,
-    encoder_attn_layer_norm: LayerNorm<B>,
-    fc1: Linear<B>,
-    fc2: Linear<B>,
-    final_layer_norm: LayerNorm<B>,
+    pub(crate) self_attn: MultiHeadAttention<B>,
+    pub(crate) self_attn_layer_norm: LayerNorm<B>,
+    pub(crate) encoder_attn: MultiHeadAttention<B>,
+    pub(crate) encoder_attn_layer_norm: LayerNorm<B>,
+    pub(crate) fc1: Linear<B>,
+    pub(crate) fc2: Linear<B>,
+    pub(crate) final_layer_norm: LayerNorm<B>,
 }
 
 impl<B: Backend> DecoderLayer<B> {
@@ -131,6 +131,99 @@ impl<B: Backend> WhisperDecoder<B> {
             .swap_dims(1, 2); // [B, D, vocab]
         x.matmul(weight_t) // [B, T, vocab]
     }
+
+    /// Prefill: process initial prompt tokens, populate KvCache with self+cross KV per layer.
+    pub fn prefill(
+        &self,
+        init_tokens: &[i32],
+        enc_out: Tensor<B, 3>,
+        device: &B::Device,
+    ) -> KvCache<B> {
+        let t = init_tokens.len();
+        let token_tensor = Tensor::<B, 1, Int>::from_ints(init_tokens, device).reshape([1, t]);
+        let mut x = self.embed_tokens.forward(token_tensor);
+
+        let n_layers = self.layers.len();
+        let mut cache = KvCache::new(n_layers, 0, 0);
+        let causal_mask = make_causal_mask::<B>(t, device);
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            // Self-attention prefill
+            let residual = x.clone();
+            let normed = layer.self_attn_layer_norm.forward(x);
+            let (self_k, self_v) = layer.self_attn.project_kv(normed.clone());
+            cache.set_self(i, self_k, self_v);
+            let attn_out = layer.self_attn.forward(normed.clone(), normed.clone(), normed, Some(causal_mask.clone()));
+            let x_sa = attn_out + residual;
+
+            // Cross-attention: compute and cache encoder K,V
+            let residual = x_sa.clone();
+            let normed = layer.encoder_attn_layer_norm.forward(x_sa);
+            let (cross_k, cross_v) = layer.encoder_attn.project_kv(enc_out.clone());
+            cache.set_cross(i, cross_k, cross_v);
+            let cross_out = layer.encoder_attn.forward(normed.clone(), enc_out.clone(), enc_out.clone(), None);
+            let x_ca = cross_out + residual;
+
+            // FFN
+            let residual = x_ca.clone();
+            let normed = layer.final_layer_norm.forward(x_ca);
+            let ffn_out = layer.fc2.forward(activation::gelu(layer.fc1.forward(normed)));
+            x = ffn_out + residual;
+        }
+
+        cache
+    }
+
+    /// Decode one token using the KV cache. Updates cache in place. Returns logits [1, vocab].
+    pub fn decode_step(
+        &self,
+        token: i32,
+        cache: &mut KvCache<B>,
+        device: &B::Device,
+    ) -> Tensor<B, 2> {
+        let token_tensor = Tensor::<B, 1, Int>::from_ints([token].as_slice(), device).reshape([1, 1]);
+        let mut x = self.embed_tokens.forward(token_tensor);
+
+        for (i, layer) in self.layers.iter().enumerate() {
+            // Self-attention with cached K,V
+            let residual = x.clone();
+            let normed = layer.self_attn_layer_norm.forward(x);
+            let (cached_k, cached_v) = cache.self_k(i)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .unwrap_or_else(|| {
+                    (Tensor::zeros([1, 0, self.d_model], device),
+                     Tensor::zeros([1, 0, self.d_model], device))
+                });
+            let (attn_out, new_k, new_v) = layer.self_attn.forward_cached(normed, cached_k, cached_v);
+            cache.append_self(i, new_k, new_v);
+            let x_sa = attn_out + residual;
+
+            // Cross-attention with cached encoder K,V
+            let residual = x_sa.clone();
+            let normed = layer.encoder_attn_layer_norm.forward(x_sa);
+            let cross_out = if let Some((cross_k, cross_v)) = cache.cross_k(i) {
+                layer.encoder_attn.forward_cross_cached(normed, cross_k, cross_v)
+            } else {
+                normed
+            };
+            let x_ca = cross_out + residual;
+
+            // FFN
+            let residual = x_ca.clone();
+            let normed = layer.final_layer_norm.forward(x_ca);
+            let ffn_out = layer.fc2.forward(activation::gelu(layer.fc1.forward(normed)));
+            x = ffn_out + residual;
+        }
+
+        let x = self.layer_norm.forward(x); // [1, 1, D]
+        let weight = self.embed_tokens.weight.val(); // [vocab, D]
+        let weight_t = weight
+            .unsqueeze::<3>()
+            .expand([1, self.vocab_size, self.d_model])
+            .swap_dims(1, 2);
+        let logits_3d = x.matmul(weight_t); // [1, 1, vocab]
+        logits_3d.reshape([1, self.vocab_size])
+    }
 }
 
 /// Causal mask: [1, T, T]. 0.0 for allowed positions, -1e9 for future positions.
@@ -149,6 +242,32 @@ mod tests {
     use crate::model::config::WhisperConfig;
 
     type B = NdArray;
+
+    #[test]
+    fn test_prefill_returns_cache() {
+        let mut cfg = WhisperConfig::large_v3_turbo();
+        cfg.decoder_layers = 1;
+        let device = Default::default();
+        let dec = WhisperDecoder::<B>::new(&cfg, &device);
+        let enc_out = burn::tensor::Tensor::<B, 3>::zeros([1, 10, 1280], &device);
+        let init_tokens = vec![50258i32, 50359, 50363];
+        let cache = dec.prefill(&init_tokens, enc_out, &device);
+        let (k, _) = cache.self_k(0).unwrap();
+        assert_eq!(k.dims()[1], 3);
+    }
+
+    #[test]
+    fn test_decode_step_logits_shape() {
+        let mut cfg = WhisperConfig::large_v3_turbo();
+        cfg.decoder_layers = 1;
+        let device = Default::default();
+        let dec = WhisperDecoder::<B>::new(&cfg, &device);
+        let enc_out = burn::tensor::Tensor::<B, 3>::zeros([1, 10, 1280], &device);
+        let init_tokens = vec![50258i32, 50359, 50363];
+        let mut cache = dec.prefill(&init_tokens, enc_out, &device);
+        let logits = dec.decode_step(50258i32, &mut cache, &device);
+        assert_eq!(logits.dims(), [1, 51866]);
+    }
 
     #[test]
     fn test_decoder_logits_shape() {
