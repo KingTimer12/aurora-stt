@@ -33,10 +33,6 @@ impl WeightMap {
         Ok(Self { data })
     }
 
-    pub fn get(&self, key: &str) -> Option<&(Vec<usize>, Vec<f32>)> {
-        self.data.get(key)
-    }
-
     pub fn require(&self, key: &str) -> Result<&(Vec<usize>, Vec<f32>)> {
         self.data
             .get(key)
@@ -167,16 +163,12 @@ mod tests {
 
     #[test]
     fn test_weight_map_strips_model_prefix() {
-        // Simulate what from_safetensors_path does: stores with stripped keys
         let mut raw: HashMap<String, (Vec<usize>, Vec<f32>)> = HashMap::new();
-        // Key already stripped (as from_safetensors_path would store it)
         raw.insert("encoder.conv1.weight".into(), (vec![2, 3], vec![1.0; 6]));
         raw.insert("encoder.conv2.weight".into(), (vec![2, 3], vec![2.0; 6]));
         let wm = WeightMap { data: raw };
-        // Both should be found by bare (stripped) key
-        assert!(wm.get("encoder.conv1.weight").is_some());
-        assert!(wm.get("encoder.conv2.weight").is_some());
-        // Prefixed key should NOT be found (stripping happened at insert time)
-        assert!(wm.get("model.encoder.conv1.weight").is_none());
+        assert!(wm.require("encoder.conv1.weight").is_ok());
+        assert!(wm.require("encoder.conv2.weight").is_ok());
+        assert!(wm.require("model.encoder.conv1.weight").is_err());
     }
 }

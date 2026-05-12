@@ -47,8 +47,6 @@ impl<B: Backend> MultiHeadAttention<B> {
         }
     }
 
-    /// q: [B, Tq, D], k: [B, Tk, D], v: [B, Tk, D]
-    /// mask: optional [1, Tq, Tk] additive causal mask (0.0 allowed, -1e9 blocked)
     /// Project key and value from `kv_input` (used for cross-attention init).
     /// Returns raw projected tensors [B, T, D] — NOT reshaped into heads.
     pub fn project_kv(&self, kv_input: Tensor<B, 3>) -> (Tensor<B, 3>, Tensor<B, 3>) {

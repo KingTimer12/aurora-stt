@@ -1,8 +1,6 @@
 use anyhow::Result;
-use burn::{
-    prelude::Backend,
-    tensor::{Tensor, Int},
-};
+use burn::prelude::Backend;
+use burn::tensor::Tensor;
 use crate::model::{
     config::WhisperConfig,
     decoder::WhisperDecoder,
@@ -11,46 +9,6 @@ use crate::model::{
 };
 use crate::audio::mel::MelSpectrogram;
 use crate::tokenizer::WhisperTokenizer;
-
-/// Greedy decode: pick argmax token at each step until EOT or max_new_tokens.
-/// Returns only the newly generated tokens (not including init_tokens).
-pub fn greedy_decode<B: Backend>(
-    decoder: &WhisperDecoder<B>,
-    enc_out: Tensor<B, 3>,
-    init_tokens: Vec<u32>,
-    eot_token: u32,
-    max_new_tokens: usize,
-    device: &B::Device,
-) -> Vec<u32> {
-    let mut tokens = init_tokens.clone();
-    let init_len = init_tokens.len();
-
-    for _ in 0..max_new_tokens {
-        let t = tokens.len();
-        let token_ints: Vec<i32> = tokens.iter().map(|&x| x as i32).collect();
-        let token_tensor = Tensor::<B, 1, Int>::from_ints(token_ints.as_slice(), device)
-            .reshape([1, t]);
-
-        let logits = decoder.forward(token_tensor, enc_out.clone()); // [1, t, vocab]
-        let [_, _, vocab] = logits.dims();
-
-        // Take last position: [1, vocab] — reshape from [1, 1, vocab]
-        let last_logits = logits.slice([0..1, (t-1)..t, 0..vocab]).reshape([1, vocab]);
-
-        // Argmax — returns Tensor<B, 1, Int>; extract via into_data
-        let argmax_tensor = last_logits.argmax(1); // [1]
-        let argmax_data = argmax_tensor.into_data().to_vec::<i64>().unwrap();
-        let next_token = argmax_data[0] as u32;
-        tokens.push(next_token);
-
-        if next_token == eot_token {
-            break;
-        }
-    }
-
-    // Return only newly generated tokens
-    tokens[init_len..].to_vec()
-}
 
 /// KV-cached greedy decode. O(N) attention vs O(N²) for uncached.
 pub fn greedy_decode_cached<B: Backend>(
@@ -163,24 +121,4 @@ mod tests {
         assert!(result.len() <= 10, "len={}", result.len());
     }
 
-    #[test]
-    fn test_greedy_decode_terminates() {
-        // Greedy decode with random init model stops at max_new_tokens.
-        let mut cfg = WhisperConfig::large_v3_turbo();
-        cfg.decoder_layers = 1;
-        let device = Default::default();
-        let decoder = crate::model::decoder::WhisperDecoder::<B>::new(&cfg, &device);
-        let enc_out = burn::tensor::Tensor::<B, 3>::zeros([1, 10, 1280], &device);
-        let init_tokens = vec![50258u32, 50359, 50363];
-        let result = greedy_decode::<B>(
-            &decoder,
-            enc_out,
-            init_tokens,
-            cfg.eot_token,
-            10, // max_new_tokens
-            &device,
-        );
-        // With uninit model, won't produce EOT — terminates at max_len
-        assert!(result.len() <= 10, "len={}", result.len());
-    }
 }

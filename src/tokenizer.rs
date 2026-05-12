@@ -5,7 +5,6 @@ use tokenizers::Tokenizer;
 pub struct WhisperTokenizer {
     inner: Tokenizer,
     sot: u32,
-    eot: u32,
     transcribe: u32,
     no_timestamps: u32,
 }
@@ -20,17 +19,11 @@ impl WhisperTokenizer {
 
         // Whisper special token IDs (fallback to known constants if not in vocab)
         let sot = inner.token_to_id("<|startoftranscript|>").unwrap_or(50258);
-        let eot = inner.token_to_id("<|endoftext|>").unwrap_or(50257);
         let transcribe = inner.token_to_id("<|transcribe|>").unwrap_or(50359);
         let no_timestamps = inner.token_to_id("<|notimestamps|>").unwrap_or(50363);
 
-        Ok(Self { inner, sot, eot, transcribe, no_timestamps })
+        Ok(Self { inner, sot, transcribe, no_timestamps })
     }
-
-    pub fn sot_token(&self) -> u32 { self.sot }
-    pub fn eot_token(&self) -> u32 { self.eot }
-    pub fn transcribe_token(&self) -> u32 { self.transcribe }
-    pub fn no_timestamps_token(&self) -> u32 { self.no_timestamps }
 
     /// Initial prompt tokens: [<|startoftranscript|>, <|transcribe|>, <|notimestamps|>]
     pub fn initial_tokens(&self) -> Vec<u32> {
@@ -48,14 +41,6 @@ impl WhisperTokenizer {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_special_tokens_exist() {
-        let tok = WhisperTokenizer::from_pretrained().expect("tokenizer");
-        assert!(tok.sot_token() > 0);
-        assert!(tok.eot_token() > 0);
-        assert!(tok.transcribe_token() > 0);
-    }
 
     #[test]
     fn test_decode_empty() {

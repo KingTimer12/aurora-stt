@@ -1,21 +1,17 @@
 mod audio;
-mod error;
 mod model;
 mod tokenizer;
 mod vad;
 
-use std::sync::Arc;
 use burn::backend::Metal;
 use burn::backend::wgpu::WgpuDevice;
 use crossbeam_channel::bounded;
+use std::sync::Arc;
 
 use audio::capture::start_capture;
 use model::{
-    config::WhisperConfig,
-    encoder::WhisperEncoder,
-    decoder::WhisperDecoder,
-    inference::WhisperInference,
-    weights::WeightMap,
+    config::WhisperConfig, decoder::WhisperDecoder, encoder::WhisperEncoder,
+    inference::WhisperInference, weights::WeightMap,
 };
 use tokenizer::WhisperTokenizer;
 use vad::silero::SileroVad;
@@ -32,12 +28,10 @@ fn main() -> anyhow::Result<()> {
     let device = WgpuDevice::default();
 
     eprintln!("Loading encoder weights...");
-    let encoder = WhisperEncoder::<B>::new(&cfg, &device)
-        .load_from_weights(&weights, &device)?;
+    let encoder = WhisperEncoder::<B>::new(&cfg, &device).load_from_weights(&weights, &device)?;
 
     eprintln!("Loading decoder weights...");
-    let decoder = WhisperDecoder::<B>::new(&cfg, &device)
-        .load_from_weights(&weights, &device)?;
+    let decoder = WhisperDecoder::<B>::new(&cfg, &device).load_from_weights(&weights, &device)?;
 
     let inference = Arc::new(WhisperInference::new(
         encoder, decoder, tokenizer, cfg, device,
@@ -47,13 +41,8 @@ fn main() -> anyhow::Result<()> {
     let (chunk_tx, chunk_rx) = bounded::<Vec<f32>>(8);
 
     // ── Thread 1+2: capture + VAD ─────────────────────────────────────────
+    let (capture_rx, stream) = start_capture()?;
     {
-        // mantém stream vivo
-        let (capture_rx, stream) = start_capture()?;
-        
-        // impede warning de variável não usada
-        let _keep_stream_alive = stream;
-        
         std::thread::spawn(move || {
             let mut vad = match SileroVad::new() {
                 Ok(v) => v,
@@ -62,36 +51,36 @@ fn main() -> anyhow::Result<()> {
                     return;
                 }
             };
-        
+
             let mut speech_buf: Vec<f32> = Vec::with_capacity(480_000);
             let mut silence_frames: u32 = 0;
             let mut pcm_hold: Vec<f32> = Vec::new();
-        
+
             for samples in capture_rx {
                 pcm_hold.extend_from_slice(&samples);
-        
+
                 while pcm_hold.len() >= 512 {
                     let window: Vec<f32> = pcm_hold.drain(..512).collect();
                     let prob = vad.process_chunk(&window).unwrap_or(0.0);
-        
+
                     if prob > 0.5 {
                         speech_buf.extend_from_slice(&window);
                         silence_frames = 0;
                     } else {
                         silence_frames += 1;
-        
+
                         if silence_frames > 20 {
                             if speech_buf.len() > 16_000 {
                                 let _ = chunk_tx.send(std::mem::take(&mut speech_buf));
                             } else {
                                 speech_buf.clear();
                             }
-        
+
                             silence_frames = 0;
                             vad.reset();
                         }
                     }
-        
+
                     if speech_buf.len() >= 480_000 {
                         let _ = chunk_tx.send(std::mem::take(&mut speech_buf));
                         vad.reset();
@@ -101,6 +90,8 @@ fn main() -> anyhow::Result<()> {
             }
         });
     }
+
+    let _stream = stream; // !Send — must live on main thread
 
     // ── Thread 3: Inference (main thread) ─────────────────────────────────
     eprintln!("Listening... (Ctrl+C to stop)");
