@@ -14,9 +14,11 @@ pub fn start_capture() -> Result<(Receiver<Vec<f32>>, cpal::Stream)> {
     let device = host
         .default_input_device()
         .ok_or_else(|| anyhow::anyhow!("no input device"))?;
+    eprintln!("[DEBUG] Input device: {}", device.name().unwrap_or_else(|_| "unknown".into()));
     let config = device.default_input_config()?;
     let sample_rate = config.sample_rate().0;
     let channels = config.channels() as usize;
+    eprintln!("[DEBUG] Audio config: {}Hz | {} ch | {:?}", sample_rate, channels, config.sample_format());
 
     let (tx, rx) = bounded(CHANNEL_CAPACITY);
 
@@ -54,6 +56,10 @@ where
         None
     };
 
+    // SincFixedIn requires exactly input_frames_next() samples per call.
+    // Buffer here and drain in fixed-size chunks to avoid silent Err returns.
+    let mut resample_buf: Vec<f32> = Vec::new();
+
     let stream = device.build_input_stream(
         config,
         move |data: &[T], _| {
@@ -69,16 +75,25 @@ where
                 })
                 .collect();
 
-            let samples = if let Some(ref mut r) = resampler {
-                match r.process(&[mono], None) {
-                    Ok(out) => out.into_iter().next().unwrap_or_default(),
-                    Err(_) => return,
+            if let Some(ref mut r) = resampler {
+                resample_buf.extend_from_slice(&mono);
+                loop {
+                    let needed = r.input_frames_next();
+                    if resample_buf.len() < needed {
+                        break;
+                    }
+                    let chunk: Vec<f32> = resample_buf.drain(..needed).collect();
+                    match r.process(&[chunk], None) {
+                        Ok(out) => {
+                            let samples = out.into_iter().next().unwrap_or_default();
+                            let _ = tx.try_send(samples);
+                        }
+                        Err(e) => eprintln!("[DEBUG] resample error: {e}"),
+                    }
                 }
             } else {
-                mono
-            };
-
-            let _ = tx.try_send(samples);
+                let _ = tx.try_send(mono);
+            }
         },
         |err| eprintln!("audio stream error: {err}"),
         None,
