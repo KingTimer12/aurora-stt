@@ -74,7 +74,8 @@ impl WeightMap {
         linear: burn::nn::Linear<B>,
         device: &B::Device,
     ) -> anyhow::Result<burn::nn::Linear<B>> {
-        let w = self.tensor_2d::<B>(&format!("{prefix}.weight"), device)?;
+        // PyTorch stores [d_out, d_in]; Burn 0.21 Row layout expects [d_in, d_out].
+        let w = self.tensor_2d::<B>(&format!("{prefix}.weight"), device)?.transpose();
         let b = self.tensor_1d::<B>(&format!("{prefix}.bias"), device)?;
         let record = burn::nn::LinearRecord {
             weight: Param::from_tensor(w),
@@ -90,7 +91,8 @@ impl WeightMap {
         linear: burn::nn::Linear<B>,
         device: &B::Device,
     ) -> anyhow::Result<burn::nn::Linear<B>> {
-        let w = self.tensor_2d::<B>(&format!("{prefix}.weight"), device)?;
+        // PyTorch stores [d_out, d_in]; Burn 0.21 Row layout expects [d_in, d_out].
+        let w = self.tensor_2d::<B>(&format!("{prefix}.weight"), device)?.transpose();
         let bias_key = format!("{prefix}.bias");
         let b = if self.data.contains_key(&bias_key) {
             Some(Param::from_tensor(self.tensor_1d::<B>(&bias_key, device)?))

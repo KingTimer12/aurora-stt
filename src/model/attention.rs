@@ -170,9 +170,9 @@ impl<B: Backend> MultiHeadAttention<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use burn::backend::Metal;
 
-    type B = NdArray;
+    type B = Metal;
 
     #[test]
     fn test_self_attn_output_shape() {

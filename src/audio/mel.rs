@@ -49,20 +49,33 @@ fn stft_power(audio: &[f32]) -> Vec<Vec<f32>> {
 
     let mut result = vec![vec![0.0f32; N_FRAMES]; n_freq];
 
-    for (frame_idx, start) in (0..CHUNK_SAMPLES).step_by(HOP_LENGTH).enumerate() {
+    // Reflection padding: mirror N_FFT/2 samples on each side (center=True)
+    let pad = N_FFT / 2;
+    let mut padded = Vec::with_capacity(audio.len() + 2 * pad);
+    // left: reverse of samples[1..pad+1]
+    for i in (1..=pad).rev() {
+        padded.push(audio[i]);
+    }
+    padded.extend_from_slice(audio);
+    // right: reverse of samples[n-pad-1..n-1]
+    let n = audio.len();
+    for i in (n.saturating_sub(pad + 1)..n.saturating_sub(1)).rev() {
+        padded.push(audio[i]);
+    }
+
+    for (frame_idx, start) in (0..padded.len()).step_by(HOP_LENGTH).enumerate() {
         if frame_idx >= N_FRAMES {
             break;
         }
-        let end = (start + N_FFT).min(audio.len());
         let mut buf: Vec<Complex<f32>> = (0..N_FFT)
             .map(|i| {
-                let s = if start + i < end { audio[start + i] } else { 0.0 };
+                let s = if start + i < padded.len() { padded[start + i] } else { 0.0 };
                 Complex::new(s * window[i], 0.0)
             })
             .collect();
         fft.process(&mut buf);
         for f in 0..n_freq {
-            result[f][frame_idx] = buf[f].norm_sqr(); // power spectrum
+            result[f][frame_idx] = buf[f].norm_sqr();
         }
     }
     result
@@ -83,24 +96,27 @@ fn build_mel_filters() -> Vec<Vec<f32>> {
     let mel_min = hz_to_mel(fmin);
     let mel_max = hz_to_mel(fmax);
 
-    // N_MELS + 2 evenly spaced mel points
+    // N_MELS + 2 evenly spaced mel points → convert back to Hz
     let mel_points: Vec<f32> = (0..=(N_MELS + 1))
         .map(|i| mel_min + (mel_max - mel_min) * i as f32 / (N_MELS + 1) as f32)
         .collect();
     let hz_points: Vec<f32> = mel_points.iter().map(|&m| mel_to_hz(m)).collect();
+
+    // FFT bin index for each Hz point (continuous, not rounded)
     let bin_points: Vec<f32> = hz_points
         .iter()
-        .map(|&hz| (N_FFT as f32 + 1.0) * hz / SAMPLE_RATE as f32)
+        .map(|&hz| hz * N_FFT as f32 / SAMPLE_RATE as f32)
         .collect();
 
     (0..N_MELS)
         .map(|m| {
+            let norm = 2.0 / (hz_points[m + 2] - hz_points[m]); // Slaney normalization
             (0..n_freq)
                 .map(|f| {
                     let f = f as f32;
                     let lower = (f - bin_points[m]) / (bin_points[m + 1] - bin_points[m]);
                     let upper = (bin_points[m + 2] - f) / (bin_points[m + 2] - bin_points[m + 1]);
-                    lower.min(upper).max(0.0)
+                    lower.min(upper).max(0.0) * norm
                 })
                 .collect()
         })
@@ -121,27 +137,19 @@ fn apply_mel_filters(stft: &[Vec<f32>], filters: &[Vec<f32>]) -> Vec<Vec<f32>> {
 }
 
 fn log_normalize(mel: Vec<Vec<f32>>) -> Vec<f32> {
-    // log10(max(mel, 1e-10))
-    let log_mel: Vec<Vec<f32>> = mel
+    // log10, clamp floor to 1e-10
+    let mut log_mel: Vec<f32> = mel
         .iter()
-        .map(|row| row.iter().map(|&v| v.max(1e-10).log10()).collect())
+        .flat_map(|row| row.iter().map(|&v| v.max(1e-10_f32).log10()))
         .collect();
 
-    // max value across all mel
-    let max_val = log_mel
-        .iter()
-        .flat_map(|row| row.iter())
-        .cloned()
-        .fold(f32::NEG_INFINITY, f32::max);
-
-    // (mel_log - max) / 4.0 + 1.0, clamp to [-1, 1]
-    let mut flat = Vec::with_capacity(N_MELS * N_FRAMES);
-    for row in &log_mel {
-        for &v in row {
-            flat.push(((v - max_val) / 4.0 + 1.0).clamp(-1.0, 1.0));
-        }
+    // OpenAI normalization: clamp to max-8, then (v + 4) / 4
+    let max_val = log_mel.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+    let floor = max_val - 8.0;
+    for v in &mut log_mel {
+        *v = (v.max(floor) + 4.0) / 4.0;
     }
-    flat
+    log_mel
 }
 
 #[cfg(test)]
@@ -163,10 +171,11 @@ mod tests {
         let mel = MelSpectrogram::new();
         let audio = vec![0.0f32; 16_000];
         let result = mel.compute(&audio);
-        // After OpenAI normalization: values in [-1.0, 1.0]
+        // OpenAI normalization: (log10(mel).clamp(max-8) + 4) / 4
+        // max should be exactly 1.0 (loudest bin), min around -1.0
         let max = result.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let min = result.iter().cloned().fold(f32::INFINITY, f32::min);
         assert!(max <= 1.0 + 1e-4, "max={}", max);
-        assert!(min >= -1.0 - 1e-4, "min={}", min);
+        assert!(min >= -2.0, "min={}", min);
     }
 }

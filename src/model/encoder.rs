@@ -1,5 +1,5 @@
 use burn::{
-    module::Module,
+    module::{Module, Param},
     nn::{
         conv::{Conv1d, Conv1dConfig},
         LayerNorm, LayerNormConfig, Linear, LinearConfig,
@@ -63,6 +63,8 @@ impl<B: Backend> EncoderLayer<B> {
 pub struct WhisperEncoder<B: Backend> {
     conv1: Conv1d<B>,
     conv2: Conv1d<B>,
+    /// Positional embeddings: shape [1500, 1280]. Broadcast across batch.
+    embed_positions: Param<Tensor<B, 2>>,
     layers: Vec<EncoderLayer<B>>,
     layer_norm: LayerNorm<B>,
 }
@@ -82,7 +84,9 @@ impl<B: Backend> WhisperEncoder<B> {
             .map(|_| EncoderLayer::new(cfg, device))
             .collect();
         let layer_norm = LayerNormConfig::new(cfg.d_model).init(device);
-        Self { conv1, conv2, layers, layer_norm }
+        // Initialize positional embeddings as zeros; replaced during weight loading.
+        let embed_positions = Param::from_tensor(Tensor::<B, 2>::zeros([1500, cfg.d_model], device));
+        Self { conv1, conv2, embed_positions, layers, layer_norm }
     }
 
     pub fn load_from_weights(mut self, wm: &WeightMap, device: &B::Device) -> anyhow::Result<Self> {
@@ -117,6 +121,10 @@ impl<B: Backend> WhisperEncoder<B> {
             .collect();
         self.layers = layers?;
 
+        // Load positional embeddings: weight key is "encoder.embed_positions.weight", shape [1500, 1280]
+        let pos_w = wm.tensor_2d::<B>("encoder.embed_positions.weight", device)?;
+        self.embed_positions = Param::from_tensor(pos_w);
+
         self.layer_norm = wm.load_layer_norm("encoder.layer_norm", self.layer_norm, device)?;
         Ok(self)
     }
@@ -128,11 +136,11 @@ impl<B: Backend> WhisperEncoder<B> {
         let x = activation::gelu(self.conv2.forward(x));     // [B, 1280, 1500]
 
         // Transpose to [B, 1500, 1280] for transformer layers
-        let mut x = x.swap_dims(1, 2);
+        let x = x.swap_dims(1, 2);
 
-        // NOTE: positional embeddings (embed_positions) are added during weight loading.
-        // At inference time with loaded weights, they will be added here.
-        // For now (random init), we skip them — the shape test still passes.
+        // Add positional embeddings: [1500, 1280] → unsqueeze → [1, 1500, 1280] → broadcast over batch
+        let pos = self.embed_positions.val().unsqueeze::<3>();
+        let mut x = x + pos;
 
         for layer in &self.layers {
             x = layer.forward(x);
@@ -144,10 +152,10 @@ impl<B: Backend> WhisperEncoder<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use burn::backend::Metal;
     use crate::model::config::WhisperConfig;
 
-    type B = NdArray;
+    type B = Metal;
 
     #[test]
     fn test_encoder_output_shape() {

@@ -19,20 +19,91 @@ pub fn greedy_decode_cached<B: Backend>(
     max_new_tokens: usize,
     device: &B::Device,
 ) -> Vec<u32> {
-    let mut cache: KvCache<B> = decoder.prefill(&init_tokens, enc_out, device);
-    let mut last_token = *init_tokens.last().unwrap();
+    let prefill_len = init_tokens.len();
+    // Prefill all but the last init token; decode_step processes the last one
+    // to produce logits for the first generated token (matches uncached behavior).
+    let (prefill_tokens, last_init) = init_tokens.split_at(prefill_len - 1);
+    let mut cache: KvCache<B> = decoder.prefill(prefill_tokens, enc_out, device);
+    let mut last_token = last_init[0];
     let mut generated: Vec<u32> = Vec::new();
 
-    for _ in 0..max_new_tokens {
+    let mut repeat_count = 0u32;
+    let mut last_seen = u32::MAX;
+
+    for _ in 0..max_new_tokens.saturating_sub(prefill_len) {
         let logits = decoder.decode_step(last_token, &mut cache, device);
-        let next_token = logits.argmax(1).into_data().to_vec::<i64>().unwrap()[0] as u32;
+        let next_token = logits.argmax(1).into_data().to_vec::<i32>().unwrap()[0] as u32;
         generated.push(next_token);
         if next_token == eot_token {
             break;
         }
+        // Stop on repetition (hallucination guard)
+        if next_token == last_seen {
+            repeat_count += 1;
+            if repeat_count >= 4 {
+                break;
+            }
+        } else {
+            repeat_count = 0;
+            last_seen = next_token;
+        }
         last_token = next_token as i32;
     }
 
+    generated
+}
+
+/// Simple O(N²) uncached greedy decode (for debugging).
+pub fn greedy_decode_uncached<B: Backend>(
+    decoder: &crate::model::decoder::WhisperDecoder<B>,
+    enc_out: Tensor<B, 3>,
+    init_tokens: Vec<i32>,
+    eot_token: u32,
+    max_new_tokens: usize,
+    device: &B::Device,
+) -> Vec<u32> {
+    let max_total = max_new_tokens; // max_new_tokens = max_target_positions (448)
+    let mut tokens = init_tokens;
+    let mut generated = Vec::new();
+    let mut repeat_count = 0u32;
+    let mut last_seen = u32::MAX;
+
+    for _ in 0..max_total {
+        if tokens.len() >= max_total { break; }
+        let logits = decoder.forward_uncached(&tokens, enc_out.clone(), device);
+        let next_token = logits.argmax(1).into_data().to_vec::<i32>().unwrap()[0] as u32;
+        generated.push(next_token);
+        if next_token == eot_token { break; }
+
+        // Single-token consecutive guard
+        if next_token == last_seen {
+            repeat_count += 1;
+            if repeat_count >= 4 { break; }
+        } else {
+            repeat_count = 0;
+            last_seen = next_token;
+        }
+
+        // N-gram repetition guard: detect period-1..4 loops (e.g. "blá, blá, blá")
+        let n = generated.len();
+        if n >= 8 {
+            let mut looping = false;
+            for period in 1usize..=4 {
+                if n >= period * 4 {
+                    let tail = &generated[n - period * 4..];
+                    // Check if last 4 cycles of `period` tokens are all identical
+                    let chunk = &tail[..period];
+                    if tail.chunks(period).all(|c| c == chunk) {
+                        looping = true;
+                        break;
+                    }
+                }
+            }
+            if looping { break; }
+        }
+
+        tokens.push(next_token as i32);
+    }
     generated
 }
 
@@ -75,7 +146,8 @@ impl<B: Backend> WhisperInference<B> {
 
         let init_tokens = self.tokenizer.initial_tokens();
         let init_i32: Vec<i32> = init_tokens.iter().map(|&t| t as i32).collect();
-        let tokens = greedy_decode_cached::<B>(
+
+        let tokens = greedy_decode_uncached::<B>(
             &self.decoder,
             enc_out,
             init_i32,
@@ -97,10 +169,10 @@ impl<B: Backend> WhisperInference<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use burn::backend::Metal;
     use crate::model::config::WhisperConfig;
 
-    type B = NdArray;
+    type B = Metal;
 
     #[test]
     fn test_greedy_decode_cached_terminates() {

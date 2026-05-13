@@ -45,20 +45,6 @@ impl<B: Backend> KvCache<B> {
         self.self_v[layer] = Some(v);
     }
 
-    /// Append one step's K,V to the self-attention cache (called each decode step).
-    pub fn append_self(&mut self, layer: usize, k_new: Tensor<B, 3>, v_new: Tensor<B, 3>) {
-        let k = match self.self_k[layer].take() {
-            Some(existing) => Tensor::cat(vec![existing, k_new], 1),
-            None => k_new,
-        };
-        let v = match self.self_v[layer].take() {
-            Some(existing) => Tensor::cat(vec![existing, v_new], 1),
-            None => v_new,
-        };
-        self.self_k[layer] = Some(k);
-        self.self_v[layer] = Some(v);
-    }
-
     /// Set cross-attention KV for layer `i` (called once after encoding).
     pub fn set_cross(&mut self, layer: usize, k: Tensor<B, 3>, v: Tensor<B, 3>) {
         self.cross_k[layer] = Some(k);
@@ -69,9 +55,9 @@ impl<B: Backend> KvCache<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use burn::backend::Metal;
 
-    type B = NdArray;
+    type B = Metal;
 
     #[test]
     fn test_kv_cache_init_empty() {
@@ -89,10 +75,6 @@ mod tests {
         let k1 = burn::tensor::Tensor::<B, 3>::zeros([1, 3, 4], &device);
         let v1 = burn::tensor::Tensor::<B, 3>::zeros([1, 3, 4], &device);
         cache.set_self(0, k1, v1);
-
-        let k2 = burn::tensor::Tensor::<B, 3>::ones([1, 1, 4], &device);
-        let v2 = burn::tensor::Tensor::<B, 3>::ones([1, 1, 4], &device);
-        cache.append_self(0, k2, v2);
 
         let (k, _) = cache.self_k(0).unwrap();
         assert_eq!(k.dims(), [1, 4, 4]); // 3+1 = 4 tokens

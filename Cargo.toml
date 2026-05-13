@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 burn = { version = "0.21.0", features = ["metal", "ndarray"] }
-ort = { version = "2.0.0-rc.12", features = ["download-binaries"] }
+wavekat-vad = { version = "0.1.14", features = ["firered", "denoise"], default-features = false }
 cpal = "0.15"
 tokenizers = { version = "0.21", default-features = false, features = ["http", "fancy-regex"] }
 hf-hub = "0.3"

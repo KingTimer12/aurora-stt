@@ -51,6 +51,8 @@ impl<B: Backend> DecoderLayer<B> {
 #[derive(Module, Debug)]
 pub struct WhisperDecoder<B: Backend> {
     embed_tokens: Embedding<B>,
+    /// Positional embeddings: shape [max_target_positions, d_model].
+    embed_positions: burn::module::Param<burn::tensor::Tensor<B, 2>>,
     layers: Vec<DecoderLayer<B>>,
     layer_norm: LayerNorm<B>,
     vocab_size: usize,
@@ -59,8 +61,11 @@ pub struct WhisperDecoder<B: Backend> {
 
 impl<B: Backend> WhisperDecoder<B> {
     pub fn new(cfg: &WhisperConfig, device: &B::Device) -> Self {
+        use burn::module::Param;
+        use burn::tensor::Tensor;
         Self {
             embed_tokens: EmbeddingConfig::new(cfg.vocab_size, cfg.d_model).init(device),
+            embed_positions: Param::from_tensor(Tensor::<B, 2>::zeros([cfg.max_target_positions, cfg.d_model], device)),
             layers: (0..cfg.decoder_layers).map(|_| DecoderLayer::new(cfg, device)).collect(),
             layer_norm: LayerNormConfig::new(cfg.d_model).init(device),
             vocab_size: cfg.vocab_size,
@@ -69,12 +74,14 @@ impl<B: Backend> WhisperDecoder<B> {
     }
 
     pub fn load_from_weights(mut self, wm: &WeightMap, device: &B::Device) -> anyhow::Result<Self> {
-        // embed_tokens.weight [vocab_size, d_model]
         let embed_w = wm.tensor_2d::<B>("decoder.embed_tokens.weight", device)?;
         let embed_record = burn::nn::EmbeddingRecord {
             weight: burn::module::Param::from_tensor(embed_w),
         };
         self.embed_tokens = self.embed_tokens.load_record(embed_record);
+
+        let pos_w = wm.tensor_2d::<B>("decoder.embed_positions.weight", device)?;
+        self.embed_positions = burn::module::Param::from_tensor(pos_w);
 
         let layers: anyhow::Result<Vec<_>> = self.layers.into_iter().enumerate()
             .map(|(i, layer)| layer.load_from_weights(wm, &format!("decoder.layers.{i}"), device))
@@ -83,6 +90,50 @@ impl<B: Backend> WhisperDecoder<B> {
 
         self.layer_norm = wm.load_layer_norm("decoder.layer_norm", self.layer_norm, device)?;
         Ok(self)
+    }
+
+    /// Simple uncached forward: process all `tokens` at once, return logits [1, vocab] for last position.
+    /// Used for debugging — O(N²) attention.
+    pub fn forward_uncached(
+        &self,
+        tokens: &[i32],
+        enc_out: Tensor<B, 3>,
+        device: &B::Device,
+    ) -> Tensor<B, 2> {
+        let t = tokens.len();
+        let token_tensor = Tensor::<B, 1, Int>::from_ints(tokens, device).reshape([1, t]);
+        let tok_emb = self.embed_tokens.forward(token_tensor);            // [1, t, d]
+        let pos_emb = self.embed_positions.val().slice([0..t]).unsqueeze::<3>(); // [1, t, d]
+        let mut x = tok_emb + pos_emb;
+        let causal_mask = make_causal_mask::<B>(t, device);
+
+        for layer in &self.layers {
+            // Self-attention (causal)
+            let residual = x.clone();
+            let normed = layer.self_attn_layer_norm.forward(x);
+            let attn_out = layer.self_attn.forward(normed.clone(), normed.clone(), normed, Some(causal_mask.clone()));
+            let x_sa = attn_out + residual;
+
+            // Cross-attention
+            let residual = x_sa.clone();
+            let normed = layer.encoder_attn_layer_norm.forward(x_sa);
+            let cross_out = layer.encoder_attn.forward(normed.clone(), enc_out.clone(), enc_out.clone(), None);
+            let x_ca = cross_out + residual;
+
+            // FFN
+            let residual = x_ca.clone();
+            let normed = layer.final_layer_norm.forward(x_ca);
+            let ffn_out = layer.fc2.forward(activation::gelu(layer.fc1.forward(normed)));
+            x = ffn_out + residual;
+        }
+
+        let x = self.layer_norm.forward(x);                       // [1, t, d]
+        let last = x.slice([0..1, t-1..t]);                        // [1, 1, d]
+        let weight = self.embed_tokens.weight.val();               // [V, d]
+        let weight_t = weight.unsqueeze::<3>()
+            .expand([1, self.vocab_size, self.d_model])
+            .swap_dims(1, 2);                                      // [1, d, V]
+        last.matmul(weight_t).reshape([1, self.vocab_size])        // [1, V]
     }
 
     /// Prefill: process initial prompt tokens, populate KvCache with self+cross KV per layer.
@@ -94,7 +145,9 @@ impl<B: Backend> WhisperDecoder<B> {
     ) -> KvCache<B> {
         let t = init_tokens.len();
         let token_tensor = Tensor::<B, 1, Int>::from_ints(init_tokens, device).reshape([1, t]);
-        let mut x = self.embed_tokens.forward(token_tensor);
+        let tok_emb = self.embed_tokens.forward(token_tensor);
+        let pos_emb = self.embed_positions.val().slice([0..t]).unsqueeze::<3>();
+        let mut x = tok_emb + pos_emb;
 
         let n_layers = self.layers.len();
         let mut cache = KvCache::new(n_layers, 0, 0);
@@ -120,7 +173,8 @@ impl<B: Backend> WhisperDecoder<B> {
             // FFN
             let residual = x_ca.clone();
             let normed = layer.final_layer_norm.forward(x_ca);
-            let ffn_out = layer.fc2.forward(activation::gelu(layer.fc1.forward(normed)));
+            let fc1_out = layer.fc1.forward(normed);
+            let ffn_out = layer.fc2.forward(activation::gelu(fc1_out));
             x = ffn_out + residual;
         }
 
@@ -135,7 +189,12 @@ impl<B: Backend> WhisperDecoder<B> {
         device: &B::Device,
     ) -> Tensor<B, 2> {
         let token_tensor = Tensor::<B, 1, Int>::from_ints([token].as_slice(), device).reshape([1, 1]);
-        let mut x = self.embed_tokens.forward(token_tensor);
+        let tok_emb = self.embed_tokens.forward(token_tensor);
+        // Position = current cache length (tokens already seen).
+        let max_pos = self.embed_positions.val().dims()[0];
+        let pos = cache.self_k(0).map(|(k, _)| k.dims()[1]).unwrap_or(0).min(max_pos - 1);
+        let pos_emb = self.embed_positions.val().slice([pos..pos + 1]).unsqueeze::<3>();
+        let mut x = tok_emb + pos_emb;
 
         for (i, layer) in self.layers.iter().enumerate() {
             // Self-attention with cached K,V
@@ -148,7 +207,7 @@ impl<B: Backend> WhisperDecoder<B> {
                      Tensor::zeros([1, 0, self.d_model], device))
                 });
             let (attn_out, new_k, new_v) = layer.self_attn.forward_cached(normed, cached_k, cached_v);
-            cache.append_self(i, new_k, new_v);
+            cache.set_self(i, new_k, new_v);
             let x_sa = attn_out + residual;
 
             // Cross-attention with cached encoder K,V
@@ -168,14 +227,12 @@ impl<B: Backend> WhisperDecoder<B> {
             x = ffn_out + residual;
         }
 
-        let x = self.layer_norm.forward(x); // [1, 1, D]
-        let weight = self.embed_tokens.weight.val(); // [vocab, D]
-        let weight_t = weight
-            .unsqueeze::<3>()
+        let x = self.layer_norm.forward(x);
+        let weight = self.embed_tokens.weight.val();
+        let weight_t = weight.unsqueeze::<3>()
             .expand([1, self.vocab_size, self.d_model])
             .swap_dims(1, 2);
-        let logits_3d = x.matmul(weight_t); // [1, 1, vocab]
-        logits_3d.reshape([1, self.vocab_size])
+        x.matmul(weight_t).reshape([1, self.vocab_size])
     }
 }
 
@@ -191,10 +248,10 @@ fn make_causal_mask<B: Backend>(size: usize, device: &B::Device) -> Tensor<B, 3>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use burn::backend::NdArray;
+    use burn::backend::Metal;
     use crate::model::config::WhisperConfig;
 
-    type B = NdArray;
+    type B = Metal;
 
     #[test]
     fn test_prefill_returns_cache() {
